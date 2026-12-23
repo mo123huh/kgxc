@@ -167,6 +167,27 @@ input,textarea,select{font-family:inherit;font-size:13.5px;color:var(--ink)}
 }
 .theme-btn:hover{border-color:var(--line-strong);transform:translateY(-1px)}
 .theme-btn i{width:16px;height:16px;border-radius:50%;display:block;background:linear-gradient(140deg,var(--accent),#8a63d2)}
+.sync-btn{font-size:15px;color:var(--ink2);position:relative;line-height:1}
+.sync-btn .sd{position:absolute;right:7px;bottom:6px;width:7px;height:7px;border-radius:50%;background:var(--line-strong);transition:.2s}
+.sync-btn.on .sd{background:#22a06b}
+.sync-btn.err .sd{background:#e0524b}
+.sync-btn.busy .sd{background:#d9a441;animation:syncPulse 1s infinite}
+@keyframes syncPulse{50%{opacity:.2}}
+.mob-only{display:none;height:26px;padding:0 9px;border-radius:8px;font-size:11.5px;color:var(--muted);border:1px solid var(--line);background:var(--surface);align-items:center}
+.sync-card{border:1px solid var(--line);border-radius:14px;padding:14px;background:var(--surface2);margin-bottom:14px}
+.sync-line{display:flex;align-items:center;justify-content:space-between;font-size:13px;color:var(--ink2);padding:3px 0}
+.sync-line b{color:var(--ink);font-weight:600}
+.sync-tip{font-size:12px;color:var(--muted);line-height:1.8}
+.sync-tip a{color:var(--accent);text-decoration:underline}
+.sync-ok{color:#1c8557}
+.sync-err{color:#c2410c}
+.tm-row{display:flex;align-items:center;gap:6px;padding:7px 8px;border-radius:9px;font-size:13.5px;color:var(--ink2)}
+.tm-row:hover{background:var(--hover)}
+.tm-row .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tm-row button{width:26px;height:26px;border-radius:7px;color:var(--muted);font-size:13px;flex:0 0 auto}
+.tm-row button:hover{background:var(--surface);color:var(--ink)}
+.tm-row.lv0{font-weight:600;color:var(--ink)}
+
 
 .theme-pop{
   position:fixed;z-index:120;background:var(--surface);border:1px solid var(--line);border-radius:16px;
@@ -440,6 +461,8 @@ details.ans[open] summary::before{transform:rotate(90deg)}
   .hud-btn{font-size:10.5px;padding:0 6px;height:26px}
   .sheet-body{max-height:calc(100vh - 200px)}
   .theme-pop{width:calc(100vw - 28px);max-width:260px}
+  .mob-only{display:inline-flex;align-items:center}
+  .sync-row{display:flex;gap:7px;padding:10px 0 0}
 }
 @media(max-width:600px){
   .tabs .tab{padding:0 10px;font-size:12px}
@@ -478,7 +501,8 @@ details.ans[open] summary::before{transform:rotate(90deg)}
         <span id="saveState">本地存储</span>
         <span id="meterTxt">0.00 MB</span>
       </div>
-      <div class="side-tools" style="padding:10px 0 0">
+      <div class="sync-row"><button class="btn-mini" id="btnSyncCfg" style="width:100%">☁ 云端同步 · 未连接</button></div>
+      <div class="side-tools" style="padding:8px 0 0">
         <button class="btn-mini" id="btnExport">导出备份</button>
         <button class="btn-mini" id="btnImport">导入</button>
         <button class="btn-mini" id="btnHelp">说明</button>
@@ -492,6 +516,7 @@ details.ans[open] summary::before{transform:rotate(90deg)}
     <header class="topbar">
       <select class="mob-select" id="mobSel"></select>
       <div class="crumbs" id="crumbs"></div>
+      <button class="theme-btn sync-btn" id="btnSync" title="云端同步"><span class="sd"></span>☁</button>
       <button class="theme-btn" id="btnTheme" title="切换配色"><i id="themeDot"></i></button>
       <div class="searchbox">
         <span class="icon">⌕</span>
@@ -858,6 +883,11 @@ function start(){
   bind();
   renderAll();
   paintSaveState(true);
+  loadSyncCfg();
+  paintSync();
+  if(SY.token && SY.owner){
+    setTimeout(function(){ syncNow(false); }, 900);
+  }
   try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
 }
 
@@ -929,6 +959,9 @@ function ensureDb(){
 }
 function normalize(){
   S.cards = S.cards || {};
+  S.del = S.del || {};
+  S.del.nodes = S.del.nodes || {};
+  S.del.cards = S.del.cards || {};
   S.meta = S.meta || {examDate:''};
   if(!S.meta.theme) S.meta.theme = 'paper';
   if(!S.meta.links || !S.meta.links.length) S.meta.links = DEFAULT_LINKS.slice();
@@ -943,8 +976,9 @@ var lastSaveOK = false;
 function save(){
   if(!S) return false;
   S._ts = Date.now();
+  var clean = cleanState(S);
   var json;
-  try{ json = JSON.stringify(S); }catch(e){ return false; }
+  try{ json = JSON.stringify(clean); }catch(e){ return false; }
   lastSize = json.length * 2 / 1024 / 1024;
 
   var ok = false;
@@ -957,11 +991,12 @@ function save(){
     }
   }catch(e){ ok = false; }
 
-  if(DB.db){ dbPut(S); ok = true; }   // 数据库能写就算保存成功
+  if(DB.db){ dbPut(clean); ok = true; }   // 数据库能写就算保存成功
 
   lastSaveOK = ok;
   paintSaveState(ok);
   if(!ok && !DB.ok) toast('浏览器没让写入存储（可能是无痕模式），退出无痕后再试');
+  scheduleSync();
   return ok;
 }
 
@@ -1075,25 +1110,9 @@ function renderTree(){
         if(b){
           ev.stopPropagation();
           var a=b.getAttribute('data-a');
-          if(a==='add'){
-            var name=prompt('新增子知识点名称（如：定义判断）','');
-            if(name && name.trim()){
-              n.children = n.children || [];
-              n.children.push({id:uid(), name:name.trim(), open:true, children:[]});
-              n.open=true; save(); renderAll();
-            }
-          }else if(a==='ren'){
-            var nn=prompt('重命名', n.name);
-            if(nn && nn.trim()){ n.name=nn.trim(); save(); renderAll(); }
-          }else if(a==='del'){
-            if(confirm('删除「'+n.name+'」及其下所有技巧/心得/例题/错题？此操作不可撤销。')){
-              nodesUnder(n).forEach(function(x){ delete S.cards[x.id]; });
-              var f=findNode(n.id);
-              if(f){ f.list.splice(f.list.indexOf(n),1); }
-              if(!findNode(S.ui.sel)) S.ui.sel = S.nodes[0] ? S.nodes[0].id : null;
-              save(); renderAll();
-            }
-          }
+          if(a==='add'){ addChildNode(n); }
+          else if(a==='ren'){ renameNode(n); }
+          else if(a==='del'){ delNode(n); }
           return;
         }
         var caret = ev.target.closest('.caret');
@@ -1235,6 +1254,7 @@ function renderMap(host){
         '<span class="tool-div"></span>' +
         '<button class="hud-btn" id="hudExpand">全部展开</button>' +
         '<button class="hud-btn" id="hudCollapse">收起到二级</button>' +
+        '<button class="mob-only" id="btnTreeMobile">知识点管理</button>' +
         '<span class="grow"></span>' +
         '<span class="tool-hint">滚轮缩放 · 空白处拖动</span>' +
         '<div class="zoombar">' +
@@ -1408,6 +1428,8 @@ function renderMap(host){
     applyMapTransform();
   }, {passive:false});
 
+  var tm=$('#btnTreeMobile');
+  if(tm) tm.addEventListener('click', openTreeSheet);
   $('#zIn').addEventListener('click', function(){ zoomBy(1.18); });
   $('#zOut').addEventListener('click', function(){ zoomBy(1/1.18); });
   $('#zFit').addEventListener('click', function(){ fitMap('all'); });
@@ -1571,6 +1593,7 @@ function renderCards(host, type){
       if(act==='edit'){ openEditor(nid, type, arr[idx]); }
       else if(act==='del'){
         if(confirm('删除这条'+TYPES[type].label+'？')){
+          S.del.cards[eid]=Date.now();
           arr.splice(idx,1); save(); renderView(); renderHead();
         }
       }
@@ -1969,18 +1992,530 @@ function openHelp(){
         '<li>打开「含子知识点」，看大模块时能把所有子项的内容一起翻出来。</li>' +
         '<li>错题按掌握度自动排复习：未掌握 1 天、半懂 3 天、已掌握 7 天；到期会在顶部亮起"今日待复习"。</li>' +
       '</ul>' +
+      '<h4>电脑手机同步</h4>' +
+      '<ul>' +
+        '<li>点右上角 ☁（或左下角「云端同步」）→ 按两步生成 GitHub 令牌并粘贴，会自动建一个只有你能看的私有仓库。</li>' +
+        '<li>手机、电脑各填一次同一个令牌就互通：改完约 2 秒自动上传，另一台打开时自动拉取。</li>' +
+        '<li>两边同时改也不会互相覆盖：按条合并，各自新增的都保留；删除的记录有墓碑，不会被对方"复活"。</li>' +
+      '</ul>' +
+      '<h4>手机上怎么编辑</h4>' +
+      '<ul>' +
+        '<li>顶部下拉框选知识点；导图区的「知识点管理」可以加/改名/删知识点。</li>' +
+        '<li>切到「技巧 / 心得 / 例题 / 错题」页，右上角「＋ 新增」录入，图片点一下就能从相册选。</li>' +
+        '<li>导图里单指拖动看全图，双指捏合缩放。</li>' +
+      '</ul>' +
       '<h4>快捷键</h4>' +
       '<ul>' +
         '<li><kbd>/</kbd> 聚焦搜索　<kbd>N</kbd> 在当前知识点新增　<kbd>Esc</kbd> 关闭弹窗</li>' +
         '<li>导图：滚轮缩放，空白处拖拽平移，双击节点折叠/展开</li>' +
       '</ul>' +
       '<h4>数据在哪</h4>' +
-      '<p>全部数据（含图片）存在<b>当前浏览器本地</b>，不上传服务器。换电脑、换浏览器、清理浏览器数据都会丢，所以：</p>' +
-      '<div class="warn">建议每周点一次左下角「导出备份」，存一份 JSON。换设备时用「导入」还原。<br>浏览器本地容量约 5MB，图片已自动压缩；进度条见左下角。</div>' +
+      '<p>数据默认存在<b>当前浏览器本地</b>（localStorage + IndexedDB 双写，外加一份自动备份）；开了云端同步后，还会存在你自己 GitHub 账号下的私有仓库里。</p>' +
+      '<div class="warn">没开同步时，换电脑、换浏览器、清理浏览器数据都可能丢，建议每周导出一次备份 JSON。<br>开了同步后两台设备自动一致，仍然建议每月导出一份放网盘。</div>' +
     '</div>' +
     '<div class="sheet-foot"><button class="btn primary" id="edCancel">知道了</button></div>';
   $('#modal').classList.add('on');
   $('#edClose').onclick=$('#edCancel').onclick=closeEditor;
+}
+
+/* =========================================================
+   云端同步：GitHub 私有仓库（自带账号即可，无需服务器）
+   ========================================================= */
+var SYNC_KEY = 'gongkao_sync_v1';
+var SYNC_REPO = 'gongkao-zhitu-data';
+var SY = {token:'', owner:'', repo:SYNC_REPO, auto:true, lastAt:0, lastErr:''};
+var syncing=false, syncTimer=null, syncApplying=false;
+
+function loadSyncCfg(){
+  var raw=null;
+  try{ raw=localStorage.getItem(SYNC_KEY); }catch(e){}
+  if(raw){
+    try{
+      var o=JSON.parse(raw);
+      if(o && o.token){ SY.token=o.token; SY.owner=o.owner||''; SY.repo=o.repo||SYNC_REPO;
+        SY.auto=o.auto!==false; SY.lastAt=o.lastAt||0; }
+    }catch(e){}
+  }
+}
+function saveSyncCfg(){
+  try{ localStorage.setItem(SYNC_KEY, JSON.stringify({token:SY.token, owner:SY.owner, repo:SY.repo, auto:SY.auto, lastAt:SY.lastAt})); }catch(e){}
+}
+function syncTimeText(){
+  if(!SY.lastAt) return '尚未同步';
+  var d=new Date(SY.lastAt);
+  return '上次 '+pad(d.getHours())+':'+pad(d.getMinutes());
+}
+function paintSync(){
+  var on=!!(SY.token && SY.owner);
+  var b=$('#btnSync');
+  if(b){
+    b.className='theme-btn sync-btn'+(syncing?' busy':(SY.lastErr?' err':(on?' on':'')));
+    b.title = on ? ('云端同步 · '+(syncing?'同步中':syncTimeText())) : '云端同步 · 未连接';
+  }
+  var c=$('#btnSyncCfg');
+  if(c) c.textContent='☁ 云端同步 · '+(on ? (syncing?'同步中…':(SY.lastErr?'失败，点此查看':'已连接')) : '未连接');
+}
+
+/* ---------- 合并：按条对比，两边新增都保留 ---------- */
+function mergeDel(x,y){
+  var out={}, k; x=x||{}; y=y||{};
+  for(k in x){ if(Object.prototype.hasOwnProperty.call(x,k)) out[k]=x[k]; }
+  for(k in y){ if(Object.prototype.hasOwnProperty.call(y,k)) out[k]=Math.max(out[k]||0, y[k]); }
+  var cut=Date.now()-120*86400000;
+  for(k in out){ if(out[k]<cut) delete out[k]; }
+  return out;
+}
+function isDead(map, id, born){
+  var ts = map && map[id];
+  if(!ts) return false;
+  return ts >= (born||0);
+}
+function mergeNode(a,b,dels){
+  var node = a || b;
+  var name = (a && b) ? (((b.ut||0)>(a.ut||0)) ? b.name : a.name) : node.name;
+  var at = Math.min((a&&a.at)||0,(b&&b.at)||0) || ((a&&a.at)||(b&&b.at)||0);
+  var ut = Math.max((a&&a.ut)||0,(b&&b.ut)||0);
+  var open = (a ? a.open!==false : true);
+  return {id:node.id, name:name, open:open, at:at, ut:ut,
+          children:mergeList(a&&a.children, b&&b.children, dels)};
+}
+function mergeList(A,B,dels){
+  var out=[], seen={};
+  (A||[]).forEach(function(na){
+    seen[na.id]=1;
+    var nb=null;
+    (B||[]).forEach(function(x){ if(x.id===na.id) nb=x; });
+    if(!nb && isDead(dels.nodes, na.id, na.ut||na.at)) return;
+    out.push(mergeNode(na, nb, dels));
+  });
+  (B||[]).forEach(function(nb){
+    if(seen[nb.id]) return;
+    if(isDead(dels.nodes, nb.id, nb.ut||nb.at)) return;
+    out.push(mergeNode(null, nb, dels));
+  });
+  return out;
+}
+function mergeItems(la,lb,dels){
+  var map={}, order=[], out=[];
+  (la||[]).forEach(function(e){ map[e.id]=e; order.push(e.id); });
+  (lb||[]).forEach(function(e){
+    if(map[e.id]){ if((e.t||0)>(map[e.id].t||0)) map[e.id]=e; }
+    else { map[e.id]=e; order.push(e.id); }
+  });
+  order.forEach(function(id){
+    var e=map[id];
+    if(!e) return;
+    if(isDead(dels.cards, id, e.t)) return;
+    out.push(e);
+  });
+  return out;
+}
+function mergeCards(A,B,dels){
+  var out={}, ids={}, any;
+  A=A||{}; B=B||{};
+  Object.keys(A).forEach(function(k){ ids[k]=1; });
+  Object.keys(B).forEach(function(k){ ids[k]=1; });
+  Object.keys(ids).forEach(function(nid){
+    if(isDead(dels.nodes, nid, 0) && !(A[nid]||B[nid])) return;
+    var ca=A[nid]||{}, cb=B[nid]||{}, oc={}; any=false;
+    TAB_ORDER.forEach(function(t){
+      var m=mergeItems(ca[t], cb[t], dels);
+      oc[t]=m;
+      if(m.length) any=true;
+    });
+    if(any) out[nid]=oc;
+  });
+  return out;
+}
+function mergeLinks(x,y){
+  x=x||[]; y=y||[]; var seen={}, out=[];
+  x.forEach(function(l){ if(l&&l.id&&!seen[l.id]){ seen[l.id]=1; out.push(l); } });
+  y.forEach(function(l){ if(l&&l.id&&!seen[l.id]){ seen[l.id]=1; out.push(l); } });
+  return out;
+}
+function idByPath(list, prefix, out){
+  (list||[]).forEach(function(n){
+    var k=prefix+n.name;
+    if(out[k]===undefined) out[k]=n.id;
+    idByPath(n.children, k+'/'+n.name.length, out);   // 用长度错开，避免「ab/c」与「a/bc」碰撞
+  });
+}
+function applyRemap(st, map){
+  (function walk(list){ (list||[]).forEach(function(n){ if(map[n.id]) n.id=map[n.id]; walk(n.children); }); })(st.nodes);
+  var nc={};
+  Object.keys(st.cards||{}).forEach(function(nid){
+    var to=map[nid]||nid;
+    var src=st.cards[nid]||{}, dst=nc[to]=nc[to]||{tech:[],tip:[],eg:[],wrong:[]};
+    TAB_ORDER.forEach(function(t){
+      (src[t]||[]).forEach(function(e){
+        var dup=false;
+        dst[t].forEach(function(x){ if(x.id===e.id) dup=true; });
+        if(!dup) dst[t].push(e);
+      });
+    });
+  });
+  st.cards=nc;
+  st.del=st.del||{nodes:{},cards:{}};
+  var dn={};
+  Object.keys(st.del.nodes||{}).forEach(function(id){ dn[map[id]||id]=st.del.nodes[id]; });
+  st.del.nodes=dn;
+}
+function canonicalize(a,b){
+  var A={}, B={}, ra={}, rb={};
+  idByPath(a.nodes,'',A);
+  idByPath(b.nodes,'',B);
+  Object.keys(A).forEach(function(k){
+    var ia=A[k], ib=B[k];
+    if(ib && ia!==ib){
+      var c = ia<ib ? ia : ib;
+      if(c!==ia) ra[ia]=c;
+      if(c!==ib) rb[ib]=c;
+    }
+  });
+  if(Object.keys(ra).length) applyRemap(a, ra);
+  if(Object.keys(rb).length) applyRemap(b, rb);
+}
+function mergeState(a,b){
+  if(!b) return a;
+  if(!a) return b;
+  canonicalize(a,b);
+  var dels={nodes:mergeDel(a.del&&a.del.nodes, b.del&&b.del.nodes),
+            cards:mergeDel(a.del&&a.del.cards, b.del&&b.del.cards)};
+  var am=a.meta||{}, bm=b.meta||{};
+  var exam = ((b._ts||0)>(a._ts||0)) ? bm.examDate : am.examDate;
+  return {
+    v:2,
+    nodes: mergeList(a.nodes, b.nodes, dels),
+    cards: mergeCards(a.cards, b.cards, dels),
+    del: dels,
+    meta: {
+      examDate: exam||'',
+      links: mergeLinks(am.links, bm.links),
+      showLinks: am.showLinks!==false,
+      theme: am.theme||'paper'
+    },
+    ui: a.ui,
+    _ts: Math.max(a._ts||0, b._ts||0)
+  };
+}
+function cleanNodes(list){
+  return (list||[]).map(function(n){
+    var o={id:n.id, name:n.name, open:n.open!==false};
+    if(n.at) o.at=n.at;
+    if(n.ut) o.ut=n.ut;
+    o.children=cleanNodes(n.children);
+    return o;
+  });
+}
+function cleanState(st){
+  st=st||{};
+  return {
+    v:2,
+    nodes: cleanNodes(st.nodes),
+    cards: st.cards||{},
+    del: st.del||{nodes:{},cards:{}},
+    meta: st.meta||{},
+    ui: st.ui||{},
+    _ts: st._ts||0
+  };
+}
+function coreOf(st){
+  if(!st) return '';
+  var c2=cleanState(st);
+  return JSON.stringify({
+    n: c2.nodes,
+    c: c2.cards,
+    d: c2.del,
+    e: (c2.meta&&c2.meta.examDate)||'',
+    l: (c2.meta&&c2.meta.links)||[]
+  });
+}
+function sameCore(a,b){ return coreOf(a)===coreOf(b); }
+
+/* ---------- GitHub API ---------- */
+function ghHeaders(){
+  return {'Authorization':'Bearer '+SY.token, 'Accept':'application/vnd.github+json', 'Content-Type':'application/json'};
+}
+function gh(path, opt){
+  opt=opt||{};
+  return fetch('https://api.github.com'+path, {
+    method: opt.method||'GET',
+    headers: ghHeaders(),
+    body: opt.body ? JSON.stringify(opt.body) : undefined,
+    cache:'no-store'
+  }).then(function(r){
+    return r.text().then(function(t){
+      var j=null;
+      try{ j = t ? JSON.parse(t) : null; }catch(e){ j=null; }
+      if(!r.ok){
+        var err=new Error((j&&j.message)||('HTTP '+r.status));
+        err.status=r.status;
+        throw err;
+      }
+      return j;
+    });
+  });
+}
+function b64enc(str){
+  var bytes=new TextEncoder().encode(str), CH=0x8000, out='';
+  for(var i=0;i<bytes.length;i+=CH){
+    out += String.fromCharCode.apply(null, bytes.subarray(i, i+CH));
+  }
+  return btoa(out);
+}
+function b64dec(b64){
+  var bin=atob(String(b64).replace(/\s/g,''));
+  var bytes=new Uint8Array(bin.length);
+  for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+function syncRead(){
+  var base='/repos/'+encodeURIComponent(SY.owner)+'/'+encodeURIComponent(SY.repo)+'/contents/data.json';
+  return gh(base).then(function(j){
+    if(!j || !j.sha) return {sha:null, txt:null};
+    if(j.encoding==='base64' && j.content) return {sha:j.sha, txt:b64dec(j.content)};
+    return fetch('https://api.github.com'+base, {
+      headers:{'Authorization':'Bearer '+SY.token, 'Accept':'application/vnd.github.raw'},
+      cache:'no-store'
+    }).then(function(r){
+      if(!r.ok) throw new Error('读取数据失败 HTTP '+r.status);
+      return r.text();
+    }).then(function(t){ return {sha:j.sha, txt:t}; });
+  }).catch(function(e){
+    if(e.status===404) return {sha:null, txt:null};
+    throw e;
+  });
+}
+function syncWrite(txt, sha){
+  var body={message:'sync '+new Date().toISOString(), content:b64enc(txt)};
+  if(sha) body.sha=sha;
+  return gh('/repos/'+encodeURIComponent(SY.owner)+'/'+encodeURIComponent(SY.repo)+'/contents/data.json',
+            {method:'PUT', body:body});
+}
+
+function sheetOpen(){
+  var m=$('#modal');
+  return !!(m && m.classList.contains('on'));
+}
+function syncNow(manual){
+  if(!SY.token || !SY.owner) return Promise.resolve(false);
+  if(syncing) return Promise.resolve(false);
+  if(!manual && sheetOpen()){
+    clearTimeout(syncTimer);
+    syncTimer=setTimeout(function(){ syncNow(false); }, 6000);
+    return Promise.resolve(false);
+  }
+  syncing=true; paintSync();
+  var tries=0;
+
+  function attempt(){
+    tries++;
+    return syncRead().then(function(remote){
+      var remoteState=null;
+      if(remote.txt){ try{ remoteState=JSON.parse(remote.txt); }catch(e){ remoteState=null; } }
+      var beforeCore=coreOf(S);
+      var remoteCore=coreOf(remoteState);
+      var merged=mergeState(S, remoteState);
+      var afterCore=coreOf(merged);
+      var localDiff=beforeCore!==afterCore;
+      var remoteDiff=!remoteState || remoteCore!==afterCore;
+
+      if(localDiff){
+        S=merged; normalize();
+        syncApplying=true; save(); syncApplying=false;
+        renderAll();
+      }
+      if(remoteDiff || !remote.sha){
+        var txt=JSON.stringify(cleanState(S));
+        return syncWrite(txt, remote.sha).then(function(){ return true; }, function(e){
+          if(e.status===409 && tries<2) return attempt();
+          throw e;
+        });
+      }
+      return true;
+    });
+  }
+
+  return attempt().then(function(){
+    syncing=false; SY.lastAt=Date.now(); SY.lastErr='';
+    saveSyncCfg(); paintSync();
+    if(manual) toast('已同步');
+    return true;
+  }).catch(function(e){
+    syncing=false;
+    SY.lastErr=(e&&(e.message||String(e)))||'同步失败';
+    paintSync();
+    if(manual) toast('同步失败：'+SY.lastErr);
+    return false;
+  });
+}
+
+function scheduleSync(){
+  if(!SY.token || !SY.owner || !SY.auto || syncApplying) return;
+  clearTimeout(syncTimer);
+  syncTimer=setTimeout(function(){ syncNow(false); }, 2200);
+}
+
+function syncConnect(rawToken){
+  var t=String(rawToken||'').replace(/\s+/g,'');
+  if(!t) return Promise.reject(new Error('请先粘贴令牌'));
+  SY.token=t; SY.lastErr='';
+  return gh('/user').then(function(u){
+    if(!u || !u.login) throw new Error('令牌无效');
+    SY.owner=u.login;
+    return gh('/repos/'+encodeURIComponent(u.login)+'/'+SYNC_REPO).catch(function(e){
+      if(e.status!==404) throw e;
+      return gh('/user/repos', {method:'POST', body:{
+        name:SYNC_REPO, description:'公考智图 · 数据同步（请勿删除）', private:true, auto_init:true
+      }});
+    });
+  }).then(function(){
+    SY.repo=SYNC_REPO; saveSyncCfg(); paintSync();
+    return syncNow(true);
+  });
+}
+
+/* ---------- 同步设置面板 ---------- */
+function closeSheet(){
+  var m=$('#modal'); if(m) m.classList.remove('on');
+  editor=null;
+}
+
+function openSyncSheet(){
+  var sheet=$('#sheet');
+  var on=!!(SY.token && SY.owner);
+  var h='<div class="sheet-head"><h3>云端同步</h3><button class="x" id="syClose">✕</button></div><div class="sheet-body">';
+
+  if(!on){
+    h += '<div class="sync-tip" style="margin-bottom:14px">开启后，电脑和手机上改的内容会自动互相同步。<br>数据只存在你自己的 GitHub <b>私有仓库</b>（自动创建，别人看不到），不经过任何第三方服务器。</div>' +
+      '<div class="fld"><label>第 1 步 · 生成令牌</label>' +
+      '<div class="sync-tip">打开 <a href="https://github.com/settings/tokens/new?scopes=repo&description=gongkao-zhitu" target="_blank" rel="noopener noreferrer">GitHub 创建令牌页面</a>，直接拉到底点绿色 <b>Generate token</b>，复制 <b>ghp_</b> 开头的那串。</div></div>' +
+      '<div class="fld"><label>第 2 步 · 粘贴令牌</label>' +
+      '<input type="text" id="syToken" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx" autocomplete="off" spellcheck="false" style="font-family:ui-monospace,monospace;font-size:13px"></div>' +
+      '<div class="sync-tip">手机、电脑各填一次同一个令牌就能互通。<br>令牌只保存在本机浏览器，只用于读写你账号下的这个私有仓库。</div>';
+  }else{
+    h += '<div class="sync-card">' +
+      '<div class="sync-line"><span>账号</span><b>'+esc(SY.owner)+'</b></div>' +
+      '<div class="sync-line"><span>仓库</span><b>'+esc(SY.repo)+'</b></div>' +
+      '<div class="sync-line"><span>状态</span><b class="'+(SY.lastErr?'sync-err':'sync-ok')+'">'+
+        (syncing ? '同步中…' : (SY.lastErr ? ('失败：'+esc(SY.lastErr.slice(0,36))) : ('正常 · '+syncTimeText()))) +
+      '</b></div>' +
+      '<div class="sync-line"><span>自动同步</span><button class="pill '+(SY.auto?'on':'')+'" id="syAuto">'+(SY.auto?'已开启':'已关闭')+'</button></div>' +
+      '</div>' +
+      '<div class="sync-tip">手机上改完约 2 秒后自动上传，另一台设备打开或切换过来时会自动拉取。冲突时按条合并：两边各自新增的都会保留。</div>';
+  }
+  h += '</div><div class="sheet-foot">';
+  h += '<button class="btn ghost" id="syCancel">关闭</button>';
+  if(!on) h += '<button class="btn primary" id="syConnect">连接并同步</button>';
+  else h += '<button class="btn ghost" id="syOut">断开</button><button class="btn primary" id="syNow">立即同步</button>';
+  h += '</div>';
+
+  sheet.innerHTML=h;
+  $('#modal').classList.add('on');
+
+  $('#syClose').onclick=closeSheet;
+  $('#syCancel').onclick=closeSheet;
+
+  if(!on){
+    $('#syToken').value=SY.token||'';
+    $('#syConnect').onclick=function(){
+      var btn=this, tk=$('#syToken').value;
+      btn.disabled=true; btn.textContent='连接中…';
+      syncConnect(tk).then(function(){
+        toast('已连接，开始同步');
+        openSyncSheet();
+      }).catch(function(e){
+        btn.disabled=false; btn.textContent='连接并同步';
+        toast('连接失败：'+((e&&e.message)||'检查令牌或网络'));
+      });
+    };
+  }else{
+    $('#syNow').onclick=function(){ this.textContent='同步中…'; syncNow(true).then(openSyncSheet); };
+    $('#syAuto').onclick=function(){ SY.auto=!SY.auto; saveSyncCfg(); paintSync(); openSyncSheet(); };
+    $('#syOut').onclick=function(){
+      if(!confirm('断开同步？本机数据会保留，只是不再自动同步。')) return;
+      SY.token=''; SY.owner=''; SY.lastAt=0; SY.lastErr='';
+      saveSyncCfg(); paintSync(); closeSheet(); toast('已断开云端同步');
+    };
+  }
+}
+
+/* ---------- 手机端知识点管理 ---------- */
+function countNodes(){
+  var n=0;
+  (function walk(list){ list.forEach(function(x){ n++; if(x.children) walk(x.children); }); })(S.nodes);
+  return n;
+}
+function addChildNode(n){
+  var name=prompt('新增子知识点名称（如：定义判断）','');
+  if(name && name.trim()){
+    n.children=n.children||[];
+    var now=Date.now();
+    n.children.push({id:uid(), name:name.trim(), open:true, children:[], at:now, ut:now});
+    n.open=true; save(); renderAll();
+  }
+}
+function renameNode(n){
+  var nn=prompt('重命名', n.name);
+  if(nn && nn.trim()){ n.name=nn.trim(); n.ut=Date.now(); save(); renderAll(); }
+}
+function delNode(n){
+  if(!confirm('删除「'+n.name+'」及其下所有技巧/心得/例题/错题？此操作不可撤销。')) return;
+  var ts=Date.now();
+  nodesUnder(n).forEach(function(x){
+    S.del.nodes[x.id]=ts;
+    var c=S.cards[x.id];
+    if(c){ TAB_ORDER.forEach(function(t){ (c[t]||[]).forEach(function(e){ S.del.cards[e.id]=ts; }); }); }
+    delete S.cards[x.id];
+  });
+  var f=findNode(n.id);
+  if(f) f.list.splice(f.list.indexOf(n),1);
+  if(!findNode(S.ui.sel)) S.ui.sel = S.nodes[0] ? S.nodes[0].id : null;
+  save(); renderAll();
+}
+
+function openTreeSheet(){
+  var sheet=$('#sheet');
+  var rows='';
+  (function walk(list,d){
+    (list||[]).forEach(function(n){
+      rows += '<div class="tm-row '+(d===0?'lv0':'')+'" style="padding-left:'+(8+d*14)+'px">' +
+        '<span class="nm">'+esc(n.name)+'</span>' +
+        '<button data-a="add" data-id="'+n.id+'">＋</button>' +
+        '<button data-a="ren" data-id="'+n.id+'">✎</button>' +
+        '<button data-a="del" data-id="'+n.id+'">×</button>' +
+      '</div>';
+      if(n.children) walk(n.children, d+1);
+    });
+  })(S.nodes, 0);
+
+  sheet.innerHTML='<div class="sheet-head"><h3>知识点管理</h3><button class="x" id="tmClose">✕</button></div>' +
+    '<div class="sheet-body">' +
+      '<div class="sync-tip" style="margin-bottom:8px">点 ＋ 加下级知识点，✎ 改名，× 删除。内容和题目在「技巧 / 心得 / 例题 / 错题」页点「＋ 新增」。</div>' +
+      rows +
+      '<div class="tm-row" style="padding-left:8px"><span class="nm" style="color:var(--muted)">共 '+countNodes()+' 个知识点</span></div>' +
+    '</div>' +
+    '<div class="sheet-foot"><button class="btn ghost" id="tmClose2">关闭</button><button class="btn primary" id="tmRoot">＋ 新增一级模块</button></div>';
+  $('#modal').classList.add('on');
+  $('#tmClose').onclick=closeSheet;
+  $('#tmClose2').onclick=closeSheet;
+  $('#tmRoot').onclick=function(){
+    var name=prompt('新增模块名称（如：面试 / 公基）','');
+    if(name && name.trim()){
+      var now=Date.now();
+      var n={id:uid(), name:name.trim(), open:true, children:[], at:now, ut:now};
+      S.nodes.push(n); S.ui.sel=n.id; save(); renderAll(); openTreeSheet();
+    }
+  };
+  sheet.querySelectorAll('[data-a]').forEach(function(b){
+    b.onclick=function(){
+      var id=b.getAttribute('data-id'), a=b.getAttribute('data-a');
+      var f=findNode(id); if(!f) return;
+      if(a==='add'){ addChildNode(f.node); openTreeSheet(); }
+      else if(a==='ren'){ renameNode(f.node); openTreeSheet(); }
+      else if(a==='del'){ delNode(f.node); openTreeSheet(); }
+    };
+  });
 }
 
 /* ---------------- 全局渲染 ---------------- */
@@ -1997,7 +2532,8 @@ function bind(){
   $('#btnAddRoot').addEventListener('click', function(){
     var name=prompt('新增模块名称（如：面试 / 公基）','');
     if(name && name.trim()){
-      var n={id:uid(), name:name.trim(), open:true, children:[]};
+      var now=Date.now();
+      var n={id:uid(), name:name.trim(), open:true, children:[], at:now, ut:now};
       S.nodes.push(n);
       S.ui.sel=n.id; save(); renderAll();
     }
@@ -2014,6 +2550,18 @@ function bind(){
   });
   $('#btnHelp').addEventListener('click', openHelp);
   $('#btnTheme').addEventListener('click', function(e){ e.stopPropagation(); openThemePop(); });
+  $('#btnSync').addEventListener('click', openSyncSheet);
+  $('#btnSyncCfg').addEventListener('click', openSyncSheet);
+
+  setInterval(function(){
+    if(SY.token && SY.owner && SY.auto && document.visibilityState==='visible') syncNow(false);
+  }, 45000);
+  document.addEventListener('visibilitychange', function(){
+    if(document.visibilityState==='visible' && SY.token && SY.owner && SY.auto) syncNow(false);
+  });
+  window.addEventListener('online', function(){
+    if(SY.token && SY.owner) syncNow(false);
+  });
   $('#lbEdit').addEventListener('click', openLinksEditor);
   document.addEventListener('click', function(e){
     if(!e.target.closest('#themePop') && !e.target.closest('#btnTheme')) closeThemePop();
@@ -2082,4 +2630,3 @@ load();
 </script>
 </body>
 </html>
-<!-- （注：内容由AI生成） -->
