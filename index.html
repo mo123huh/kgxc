@@ -231,6 +231,7 @@ input,textarea,select{font-family:inherit;font-size:13.5px;color:var(--ink)}
 .map-body{flex:1;display:flex;min-height:0}
 .map-canvas{
   position:relative;flex:1;min-width:0;overflow:hidden;cursor:grab;
+  touch-action:none;-webkit-user-select:none;user-select:none;
   background-color:var(--canvas);
   background-image:radial-gradient(circle at 1px 1px,var(--dot) 1px,transparent 0);
   background-size:24px 24px;
@@ -474,8 +475,8 @@ details.ans[open] summary::before{transform:rotate(90deg)}
       </div>
       <div class="meter"><i id="meterBar" style="width:0%"></i></div>
       <div class="meter-txt">
-        <span>本地存储 · 含图片</span>
-        <span id="meterTxt">0.00 / 5 MB</span>
+        <span id="saveState">本地存储</span>
+        <span id="meterTxt">0.00 MB</span>
       </div>
       <div class="side-tools" style="padding:10px 0 0">
         <button class="btn-mini" id="btnExport">导出备份</button>
@@ -815,16 +816,116 @@ function seed(){
   S.ui.sel = idOf('资料分析');
 }
 
+var DB = {ok:false, db:null};
+var LS_OK = false, lastSize = 0;
+
+function checkLS(){
+  try{
+    localStorage.setItem('__gk_probe','1');
+    localStorage.removeItem('__gk_probe');
+    LS_OK = true;
+  }catch(e){ LS_OK = false; }
+}
+function openDb(cb){
+  try{
+    if(!window.indexedDB){ cb && cb(); return; }
+    var req = indexedDB.open('gongkao_map_db', 1);
+    req.onupgradeneeded = function(){ try{ req.result.createObjectStore('kv'); }catch(e){} };
+    req.onsuccess = function(){ DB.db = req.result; DB.ok = true; cb && cb(); };
+    req.onerror = function(){ DB.ok = false; cb && cb(); };
+    req.onblocked = function(){ cb && cb(); };
+  }catch(e){ cb && cb(); }
+}
+function dbPut(obj){
+  if(!DB.db) return;
+  try{
+    var tx = DB.db.transaction('kv','readwrite');
+    tx.objectStore('kv').put(JSON.stringify(obj), 'state');
+  }catch(e){}
+}
+function dbGet(cb){
+  if(!DB.db){ cb(null); return; }
+  try{
+    var tx = DB.db.transaction('kv','readonly');
+    var r = tx.objectStore('kv').get('state');
+    r.onsuccess = function(){ cb(r.result || null); };
+    r.onerror = function(){ cb(null); };
+  }catch(e){ cb(null); }
+}
+
+function start(){
+  applyTheme(S.meta && S.meta.theme);
+  bind();
+  renderAll();
+  paintSaveState(true);
+  try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+}
+
+function parseState(txt){
+  if(!txt) return null;
+  try{
+    var d=JSON.parse(txt);
+    if(d && d.nodes && d.nodes.length) return d;
+  }catch(e){}
+  return null;
+}
+
+/* 读数据顺序：主存储 → 上一份备份 → IndexedDB；都拿不到才新建 */
 function load(){
-  var raw=null;
-  try{ raw = localStorage.getItem(LS_KEY); }catch(e){}
-  if(raw){
-    try{
-      var d=JSON.parse(raw);
-      if(d && d.nodes && d.nodes.length){ S=d; normalize(); return; }
-    }catch(e){}
+  checkLS();
+  var raw=null, bak=null;
+  try{ raw = localStorage.getItem(LS_KEY); bak = localStorage.getItem(LS_KEY+'_bak'); }catch(e){}
+
+  var d = parseState(raw);
+  if(d){
+    lastSize = raw.length*2/1024/1024;
+    S=d; normalize(); start();
+    ensureDb();               // 后台跟数据库对一下，谁新用谁
+    return;
   }
-  seed(); save();
+
+  var d2 = parseState(bak);
+  if(d2){
+    S=d2; normalize(); start();
+    toast('主记录读取异常，已用上一份自动备份恢复');
+    save(); ensureDb();
+    return;
+  }
+
+  if(raw && !d){              // 坏数据留个底，别直接冲掉
+    try{ localStorage.setItem(LS_KEY+'_broken_'+Date.now(), raw); }catch(e){}
+  }
+
+  openDb(function(){
+    dbGet(function(txt){
+      var d3 = parseState(txt);
+      if(d3){
+        S=d3; normalize(); start();
+        toast('已从本地数据库恢复上次的记录');
+        save();
+      }else{
+        seed(); start(); save();
+      }
+    });
+  });
+}
+
+/* localStorage 有数据时，也和 IndexedDB 比一下时间戳，防止读到旧的 */
+function ensureDb(){
+  openDb(function(){
+    dbGet(function(txt){
+      if(!txt){ dbPut(S); return; }
+      try{
+        var d2=JSON.parse(txt);
+        if(d2 && d2.nodes && (d2._ts||0) > (S._ts||0)){
+          S=d2; normalize(); applyTheme(S.meta.theme); renderAll();
+          toast('已恢复较新的本地记录');
+        }else{
+          dbPut(S);
+        }
+      }catch(e){ dbPut(S); }
+    });
+  });
 }
 function normalize(){
   S.cards = S.cards || {};
@@ -838,14 +939,48 @@ function normalize(){
   S.ui.scope = S.ui.scope || 'all';
   if(!S.ui.sel || !findNode(S.ui.sel)) S.ui.sel = S.nodes[0] ? S.nodes[0].id : null;
 }
+var lastSaveOK = false;
 function save(){
+  if(!S) return false;
+  S._ts = Date.now();
+  var json;
+  try{ json = JSON.stringify(S); }catch(e){ return false; }
+  lastSize = json.length * 2 / 1024 / 1024;
+
+  var ok = false;
   try{
-    localStorage.setItem(LS_KEY, JSON.stringify(S));
-    return true;
-  }catch(e){
-    toast('浏览器存储已满：请先「导出备份」，再删除部分带图记录');
-    return false;
+    var prev = localStorage.getItem(LS_KEY);
+    localStorage.setItem(LS_KEY, json);
+    ok = localStorage.getItem(LS_KEY) !== null;
+    if(ok && prev && prev !== json){
+      try{ localStorage.setItem(LS_KEY+'_bak', prev); }catch(e){}
+    }
+  }catch(e){ ok = false; }
+
+  if(DB.db){ dbPut(S); ok = true; }   // 数据库能写就算保存成功
+
+  lastSaveOK = ok;
+  paintSaveState(ok);
+  if(!ok && !DB.ok) toast('浏览器没让写入存储（可能是无痕模式），退出无痕后再试');
+  return ok;
+}
+
+function paintSaveState(ok){
+  var st = document.getElementById('saveState');
+  var mt = document.getElementById('meterTxt');
+  var bar = document.getElementById('meterBar');
+  if(st){
+    if(ok){
+      var d=new Date();
+      st.textContent = '已保存 ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+      st.style.color = '';
+    }else{
+      st.textContent = '⚠ 未保存';
+      st.style.color = '#c2410c';
+    }
   }
+  if(mt) mt.textContent = lastSize.toFixed(2) + ' MB';
+  if(bar) bar.style.width = Math.min(100, lastSize / 20 * 100) + '%';
 }
 
 /* ---------------- 树操作 ---------------- */
@@ -983,12 +1118,6 @@ function renderTree(){
       box.scrollTop = Math.max(0, selRow.offsetTop - h*0.34);
     }
   }
-
-  // 存储占用
-  var size=0;
-  try{ size = (localStorage.getItem(LS_KEY)||'').length * 2 / 1024 / 1024; }catch(e){}
-  $('#meterBar').style.width = Math.min(100, size/5*100) + '%';
-  $('#meterTxt').textContent = size.toFixed(2) + ' / 5 MB';
 
   // 考试倒计时
   var ed=$('#examDate');
@@ -1218,24 +1347,55 @@ function renderMap(host){
 
   // 6) 交互
   var canvas=$('#mapcanvas');
+  var pts={}, pinch={last:0};
+
   canvas.addEventListener('pointerdown', function(ev){
-    if(ev.target.closest('.mnode') || ev.target.closest('.map-hud') || ev.target.closest('.map-zoom')) return;
-    var sx=ev.clientX, sy=ev.clientY, ox=mapState.tx, oy=mapState.ty;
+    if(ev.target.closest('.mnode')) return;
+    try{ canvas.setPointerCapture(ev.pointerId); }catch(e){}
+    pts[ev.pointerId]={x:ev.clientX, y:ev.clientY};
     canvas.classList.add('drag');
-    canvas.setPointerCapture(ev.pointerId);
-    function mv(e){
-      mapState.tx = ox + (e.clientX-sx);
-      mapState.ty = oy + (e.clientY-sy);
+    pinch.last=0;
+  });
+
+  canvas.addEventListener('pointermove', function(ev){
+    var p=pts[ev.pointerId];
+    if(!p) return;
+    var ids=Object.keys(pts);
+    var nx=ev.clientX, ny=ev.clientY;
+
+    if(ids.length===1){
+      mapState.tx += nx-p.x;
+      mapState.ty += ny-p.y;
+      p.x=nx; p.y=ny;
+      applyMapTransform();
+      return;
+    }
+
+    p.x=nx; p.y=ny;
+    var a=pts[ids[0]], b=pts[ids[1]];
+    var dist=Math.sqrt(Math.pow(a.x-b.x,2)+Math.pow(a.y-b.y,2));
+    if(pinch.last>0 && dist>0){
+      var k=dist/pinch.last;
+      var ns=Math.max(0.26, Math.min(2.6, mapState.scale*k));
+      var r=canvas.getBoundingClientRect();
+      var mx=(a.x+b.x)/2-r.left, my=(a.y+b.y)/2-r.top;
+      mapState.tx = mx-(mx-mapState.tx)*(ns/mapState.scale);
+      mapState.ty = my-(my-mapState.ty)*(ns/mapState.scale);
+      mapState.scale = ns;
       applyMapTransform();
     }
-    function up(){
-      canvas.classList.remove('drag');
-      canvas.removeEventListener('pointermove',mv);
-      canvas.removeEventListener('pointerup',up);
-    }
-    canvas.addEventListener('pointermove',mv);
-    canvas.addEventListener('pointerup',up);
+    pinch.last=dist;
   });
+
+  function pointerEnd(ev){
+    delete pts[ev.pointerId];
+    if(Object.keys(pts).length<2) pinch.last=0;
+    if(!Object.keys(pts).length) canvas.classList.remove('drag');
+  }
+  canvas.addEventListener('pointerup', pointerEnd);
+  canvas.addEventListener('pointercancel', pointerEnd);
+
+  canvas.addEventListener('gesturestart', function(e){ e.preventDefault(); });
   canvas.addEventListener('wheel', function(ev){
     ev.preventDefault();
     var r=canvas.getBoundingClientRect();
@@ -1917,11 +2077,9 @@ function bind(){
 
 /* ---------------- 启动 ---------------- */
 load();
-applyTheme(S.meta && S.meta.theme);
-bind();
-renderAll();
 
 })();
 </script>
 </body>
 </html>
+<!-- （注：内容由AI生成） -->
